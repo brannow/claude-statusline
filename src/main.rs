@@ -184,7 +184,12 @@ fn demo_input() -> input::Input {
             context_window_size: Some(200_000),
             used_percentage: Some(42.0),
             remaining_percentage: Some(58.0),
-            current_usage: None,
+            current_usage: Some(input::CurrentUsage {
+                input_tokens: Some(2),
+                output_tokens: Some(4),
+                cache_creation_input_tokens: Some(19_165),
+                cache_read_input_tokens: Some(64_833),
+            }),
         }),
         rate_limits: Some(input::RateLimits(vec![
             (

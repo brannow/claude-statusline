@@ -63,6 +63,17 @@ That snapshot is only rewritten when Claude Code fetches the usage endpoint (e.g
 
 If Claude Code ever forwards these windows on stdin, Source 1 picks them up live with no code change; the same window may then appear twice (once per source) until Source 2 is retired.
 
+### Why the context window is inferred, not read
+
+`context_window_size` is the *model's* window (1M). A session usually compacts earlier, at its **auto-compact window** (`auto` = 400k on native 1M models, or whatever `/autocompact` set). Since Claude Code v2.1.336 `used_percentage` is relative to that smaller window — but the payload has no field for it. Multiplying the two fields, as we did before, mixes two different bases: a session at 330k of 400k showed "84% of 967k".
+
+`auto_compact_window()` in `render.rs` recovers the window from `current_usage` tokens ÷ `used_percentage`. The percentage is a rounded integer, so this yields a range; we take `context_window_size` if it lies inside, otherwise the roundest number (400k, not 401.9k), which keeps the label from jittering.
+
+- **Why not read `autoCompactWindow` from settings:** it can also come from an env var, a launch flag, managed settings or the project, and `auto` isn't a fixed number — Claude Code raises it to 1M for some sessions. The payload already reflects the outcome of all that. It also keeps older versions working: there the percentage refers to `context_window_size`, which then lies inside the range.
+- **Why 33k is subtracted:** compaction fires ~33k below the window (367k for 400k, 967k for 1M), and 100% on the gauge should mean "compacts now". This is why the gauge reads higher than `/context`, which divides by the full window.
+- **Why "of …k" is sometimes missing:** the token counts are null or zero before the first response and after `/compact`, and `used_percentage` is capped at 100. In those cases the window can't be inferred, and naming the model's window would bring the wrong number back.
+- **Known limit:** at low fill the range is wide, so an unusual window (e.g. 900k on a 1M model) can be labelled with a rounder neighbour until roughly 85k tokens. 200k, 400k and 1M resolve correctly from ~10k tokens, which system prompt and tools normally exceed on their own.
+
 ### Why no `libc` crate
 
 `ioctl(TIOCGWINSZ)` and `isatty()` are called directly via minimal `extern "C"` bindings. Adding `libc` just for two syscalls adds a compile-time dependency and slows CI. The bindings are stable and the same on macOS/Linux.
@@ -109,7 +120,13 @@ Each line now has a stable, narrow minimum width, so all three lines survive at 
   "context_window": {
     "context_window_size": 200000,
     "used_percentage": 42.0,
-    "remaining_percentage": 58.0
+    "remaining_percentage": 58.0,
+    "current_usage": {
+      "input_tokens": 2,
+      "output_tokens": 4,
+      "cache_creation_input_tokens": 19165,
+      "cache_read_input_tokens": 64833
+    }
   },
   "agent": { "name": "..." },
   "mode": "auto",

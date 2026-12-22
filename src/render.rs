@@ -1,7 +1,7 @@
 use crate::color::{self, Palette, Rgb, L2_BG, L2_DIM, L2_TXT, RST};
 use crate::git::GitInfo;
 use crate::icons::*;
-use crate::input::{Input, RateLimits};
+use crate::input::{ContextWindow, Input, RateLimits};
 use crate::usage::LimitBar;
 
 /// Returns 2 or 3 lines depending on whether rate limits are available.
@@ -140,18 +140,12 @@ fn build_line2(input: &Input, max_width: usize) -> String {
     segments.push(format!("{tc}{time_str}{RST}{bg}"));
 
     // Context bar
-    const COMPACT_BUFFER: u64 = 33_000;
-    let ctx_size_raw = input.context_window.as_ref()
-        .and_then(|c| c.context_window_size).unwrap_or(200_000);
-    let ctx_usable = ctx_size_raw.saturating_sub(COMPACT_BUFFER);
-    let ctx_usable_k = ctx_usable / 1000;
-    let tokens_used = input.context_window.as_ref()
-        .and_then(|c| c.used_percentage).map(|p| (ctx_size_raw as f64 * p / 100.0) as u64).unwrap_or(0);
-    let pct = if ctx_usable > 0 { (tokens_used * 100 / ctx_usable).min(100) } else { 0 };
+    let ContextGauge { pct, usable } = context_gauge(input.context_window.as_ref());
     let ctx_clr = color::pct_color(pct);
     let cc = ctx_clr.fg();
     let bar = make_bar(pct, 20, &ctx_clr, &L2_DIM);
-    segments.push(format!("{bar} {cc}{pct}%{RST}{bg} {txt}of {ctx_usable_k}k{RST}{bg}"));
+    let of = usable.map(|u| format!(" {txt}of {}k{RST}{bg}", u / 1000)).unwrap_or_default();
+    segments.push(format!("{bar} {cc}{pct}%{RST}{bg}{of}"));
 
     // Cost — DeepSeek sessions sum the transcript's per-message usage and price
     // it at DeepSeek rates; everything else uses Claude Code's own total.
@@ -176,6 +170,66 @@ fn build_line2(input: &Input, max_width: usize) -> String {
     }
 
     render_segments(&segments, max_width, &bg, &dim)
+}
+
+/// Tokens below the auto-compact window at which Claude Code compacts:
+/// a 400k window compacts at ~367k, a 1M window at ~967k.
+const COMPACT_BUFFER: u64 = 33_000;
+
+#[derive(Debug, PartialEq)]
+struct ContextGauge {
+    /// Share of `usable` that is filled; 100 means auto-compact fires.
+    pct: u64,
+    /// Tokens that fit before auto-compact; None while the window is unknown.
+    usable: Option<u64>,
+}
+
+fn context_gauge(ctx: Option<&ContextWindow>) -> ContextGauge {
+    let Some((ctx, used_pct)) = ctx.and_then(|c| Some((c, c.used_percentage?))) else {
+        return ContextGauge { pct: 0, usable: None };
+    };
+    let tokens = ctx.current_usage.as_ref().map_or(0, |u| {
+        u.input_tokens.unwrap_or(0)
+            + u.cache_creation_input_tokens.unwrap_or(0)
+            + u.cache_read_input_tokens.unwrap_or(0)
+    });
+    let model_window = ctx.context_window_size.unwrap_or(200_000);
+
+    // Without a window, name none. The model's full window is no substitute:
+    // the session may compact far below it.
+    let Some(window) = auto_compact_window(tokens, used_pct, model_window) else {
+        return ContextGauge { pct: used_pct.clamp(0.0, 100.0) as u64, usable: None };
+    };
+    let usable = window.saturating_sub(COMPACT_BUFFER);
+    let pct = if usable > 0 { (tokens * 100 / usable).min(100) } else { 0 };
+    ContextGauge { pct, usable: Some(usable) }
+}
+
+/// The window `used_percentage` refers to, which Claude Code doesn't send.
+///
+/// Since v2.1.336 that is the auto-compact window (e.g. 400k), while
+/// `context_window_size` stays the model's full window (1M). The percentage is
+/// rounded to a whole number, so it only narrows the window down to a range;
+/// within it, prefer the model's window, then the roundest number. Printing
+/// the plain quotient instead would make the label jitter on every response.
+fn auto_compact_window(tokens: u64, used_pct: f64, model_window: u64) -> Option<u64> {
+    // No counts before the first response and after /compact; and a percentage
+    // capped at 100 no longer says anything about the window.
+    if tokens == 0 || used_pct >= 100.0 {
+        return None;
+    }
+    let scaled = tokens as f64 * 100.0;
+    let lo = scaled / (used_pct + 0.5);
+    let hi = if used_pct > 0.5 { scaled / (used_pct - 0.5) } else { f64::INFINITY };
+    let fits = |window: u64| (lo..=hi).contains(&(window as f64));
+
+    if fits(model_window) {
+        return Some(model_window);
+    }
+    [100_000, 50_000, 10_000, 1_000]
+        .into_iter()
+        .map(|step| (lo / step as f64).ceil() as u64 * step)
+        .find(|&window| fits(window) && window <= model_window)
 }
 
 // ── Line 3: Usage limits (subscription only) ────────────────────────────────
@@ -362,6 +416,64 @@ mod tests {
             out.push(c);
         }
         out
+    }
+
+    /// Gauge for a payload shaped like Claude Code's: `tokens` split over the
+    /// three input counters, output tokens not counted.
+    fn gauge(tokens: u64, used_pct: &str, size: u64) -> ContextGauge {
+        let ctx: ContextWindow = serde_json::from_str(&format!(
+            r#"{{ "context_window_size": {size}, "used_percentage": {used_pct},
+                 "current_usage": {{ "input_tokens": 2, "output_tokens": 9000,
+                   "cache_creation_input_tokens": 1000,
+                   "cache_read_input_tokens": {} }} }}"#,
+            tokens - 1002,
+        )).unwrap();
+        context_gauge(Some(&ctx))
+    }
+
+    #[test]
+    fn context_gauge_uses_the_auto_compact_window_not_the_model_window() {
+        // 329.6k of a 400k auto-compact window on a 1M model: used to be
+        // rendered as "84% of 967k".
+        assert_eq!(gauge(329_600, "82", 1_000_000), ContextGauge { pct: 89, usable: Some(367_000) });
+        // Captured from Claude Code 2.1.355: same session size, 200k and 1M windows.
+        assert_eq!(gauge(43_389, "22", 1_000_000), ContextGauge { pct: 25, usable: Some(167_000) });
+        assert_eq!(gauge(43_389, "4", 1_000_000), ContextGauge { pct: 4, usable: Some(967_000) });
+        // Before 2.1.336 the percentage was relative to context_window_size.
+        assert_eq!(gauge(84_000, "42", 200_000), ContextGauge { pct: 50, usable: Some(167_000) });
+    }
+
+    #[test]
+    fn auto_compact_window_is_stable_while_the_context_fills() {
+        for window in [200_000, 350_000, 400_000, 1_000_000] {
+            for tokens in (40_000..window * 99 / 100).step_by(997) {
+                let used_pct = (tokens as f64 * 100.0 / window as f64).round();
+                assert_eq!(
+                    auto_compact_window(tokens, used_pct, 1_000_000), Some(window),
+                    "{tokens} tokens at {used_pct}%",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn context_gauge_names_no_window_it_does_not_know() {
+        let unknown = ContextGauge { pct: 0, usable: None };
+        assert_eq!(context_gauge(None), unknown);
+        let zeros = r#"{ "input_tokens": 0, "output_tokens": 0,
+            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0 }"#;
+        for (used_pct, usage, pct) in [
+            ("null", "null", 0), // before the first response
+            ("null", zeros, 0),  // after /compact
+            ("0", zeros, 0),
+            ("42", "null", 42),
+        ] {
+            let ctx: ContextWindow = serde_json::from_str(&format!(
+                r#"{{ "context_window_size": 1000000, "used_percentage": {used_pct}, "current_usage": {usage} }}"#,
+            )).unwrap();
+            assert_eq!(context_gauge(Some(&ctx)), ContextGauge { pct, usable: None });
+        }
+        assert_eq!(gauge(450_000, "100", 1_000_000), ContextGauge { pct: 100, usable: None });
     }
 
     fn bar_cells(line: &str) -> usize {
